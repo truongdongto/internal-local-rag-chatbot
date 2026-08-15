@@ -1,0 +1,42 @@
+# Langchain
+langchain-core==1.2.13
+langchain
+langchain-ollama
+langchain-text-splitter
+
+# ML/AI
+transformers
+torch>=2.6         # Deep learning backend
+numpy==1.24.3      # Numerical computing
+
+# Core
+python-dotenv==1.0.0
+pydantic
+pydantic-settings
+
+
+# Local LLM
+ollama
+
+# Embeddings
+sentence-transformers  # BGE-M3
+chromadb               # Vector DB
+
+# Document Processing
+pymupdf==1.23.8               # PDF parsing
+python-docx==0.8.11           # Word documents
+pandas==2.1.1                 # CSV/Data
+beautifulsoup4==4.12.2        # HTML parsing
+html2text==2020.1.16          # HTML to Markdown
+requests==2.31.0              # Web fetching
+
+# Processing
+unstructured[pdf,docx]==0.12.0  # Document parsing
+rank-bm25==0.2.2                # BM25 retrieval
+
+# Vector & Storage
+redis==5.0.1                    # Document store
+
+# API
+fastapi==0.104.1
+uvicorn==0.24.0
