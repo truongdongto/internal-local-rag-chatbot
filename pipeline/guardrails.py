@@ -1,6 +1,7 @@
 """Guardrails & Quality Assurance Layer
 Input validation, output filtering, response evaluation"""
 
+import json
 import logging
 import re
 from typing import List, Dict, Any, Tuple
@@ -199,10 +200,15 @@ class ResponseEvaluator:
         # 1. Relevance: Check if answer addresses query
         relevance = ResponseEvaluator._calculate_relevance(response, query)
         
-        # 2. Confidence: Based on source retrieval scores
+        # 2. Confidence: Based on source retrieval scores (context blocks carry 'score')
+        def _score(r: Dict[str, Any]) -> float:
+            for key in ('score', 'rerank_score', 'similarity_score'):
+                if r.get(key) is not None:
+                    return float(r[key])
+            return 0.0
+
         confidence = (
-            sum(r.get('rerank_score', r.get('similarity_score', 0)) for r in search_results)
-            / len(search_results)
+            sum(_score(r) for r in search_results) / len(search_results)
             if search_results else 0
         )
         confidence = max(0.0, min(1.0, confidence))
@@ -218,7 +224,8 @@ class ResponseEvaluator:
             issues.append('Response too long')
         
         # 5. Check for "no information" message
-        is_no_info = "could not find" in response.lower() or "no information" in response.lower()
+        lowered = response.lower()
+        is_no_info = any(p in lowered for p in ("could not find", "no information", "không tìm thấy"))
         
         # 6. Source attribution
         has_citations = bool(search_results)
@@ -238,9 +245,47 @@ class ResponseEvaluator:
                 'num_sources_used': len(search_results)
             },
             'issues': issues,
-            'overall_score': float((relevance + confidence * 0.7 + truth_boundness) / 2.7)
+            'overall_score': float((relevance + confidence * 0.7 + truth_boundness) / 2.7),
+            'method': 'heuristic',
         }
-    
+
+    @staticmethod
+    def apply_judge(evaluation: Dict[str, Any], judge_record: Dict[str, Any]) -> Dict[str, Any]:
+        """Replace heuristic scores with LLM-as-judge scores when a judgment is available.
+
+        relevance_score       <- judge answer_relevance
+        truth_boundness_score <- judge faithfulness
+        overall_score         =  0.5 faithfulness + 0.3 relevance + 0.2 completeness
+        confidence_score (retrieval) is kept as is.
+        """
+        result = (judge_record or {}).get('result')
+        if not result:
+            return evaluation
+        merged = dict(evaluation)
+        merged['relevance_score'] = result['answer_relevance']
+        merged['truth_boundness_score'] = result['faithfulness']
+        merged['completeness_score'] = result['completeness']
+        merged['overall_score'] = round(
+            0.5 * result['faithfulness'] + 0.3 * result['answer_relevance'] + 0.2 * result['completeness'], 4
+        )
+        merged['quality_metrics'] = {
+            **evaluation.get('quality_metrics', {}),
+            'judge_verdict': result['verdict'],
+            'judge_faithfulness': result['faithfulness'],
+            'judge_answer_relevance': result['answer_relevance'],
+            'judge_completeness': result['completeness'],
+            'unsupported_claims': result['unsupported_claims'],
+            'missed_answer': result['missed_answer'],
+        }
+        issues = list(evaluation.get('issues', []))
+        if result['unsupported_claims']:
+            issues.append(f"{len(result['unsupported_claims'])} unsupported claim(s)")
+        if result['missed_answer']:
+            issues.append('Answered "not found" although the context contains the answer')
+        merged['issues'] = issues
+        merged['method'] = 'llm_judge'
+        return merged
+
     @staticmethod
     def _calculate_relevance(response: str, query: str) -> float:
         """Calculate relevance of response to query"""
@@ -271,7 +316,7 @@ class ResponseEvaluator:
         """
         # 1. If no sources, low score
         if not search_results:
-            if "could not find" in response.lower():
+            if "could not find" in response.lower() or "không tìm thấy" in response.lower():
                 return 0.8  # Correctly states no info
             return 0.2  # High risk
         
@@ -369,12 +414,36 @@ class AuditLog:
             'truth_boundness': f"{evaluation.get('truth_boundness_score', 0):.2f}",
             'issues': evaluation.get('issues', []),
             'guardrail_violations': guardrail_violations or {},
-            'overall_score': f"{evaluation.get('overall_score', 0):.2f}"
+            'overall_score': f"{evaluation.get('overall_score', 0):.2f}",
+            'evaluation_method': evaluation.get('method', 'heuristic'),
+            'evaluation_id': evaluation.get('evaluation_id', ''),
         }
-        
+
         log_message = " | ".join([f"{k}={v}" for k, v in log_entry.items()])
         self.logger.info(log_message)
-    
+
+    def log_judgment(self, record: Dict[str, Any]) -> None:
+        """Log an LLM-as-judge result (one JSON object per line, easy to analyse later)."""
+        result = record.get('result') or {}
+        entry = {
+            'type': 'judgment',
+            'evaluation_id': record.get('evaluation_id'),
+            'status': record.get('status'),
+            'mode': record.get('mode'),
+            'user_id': record.get('user_id') or 'anonymous',
+            'query': (record.get('question') or '')[:100],
+            'generator': f"{record.get('provider')}:{record.get('model')}",
+            'judge': f"{result.get('judge_provider')}:{result.get('judge_model')}" if result else None,
+            'verdict': result.get('verdict'),
+            'faithfulness': result.get('faithfulness'),
+            'answer_relevance': result.get('answer_relevance'),
+            'completeness': result.get('completeness'),
+            'missed_answer': result.get('missed_answer'),
+            'unsupported_claims': result.get('unsupported_claims'),
+            'error': record.get('error'),
+        }
+        self.logger.info("JUDGE " + json.dumps(entry, ensure_ascii=False))
+
     def log_error(self, error_type: str, error_message: str, context: Dict = None) -> None:
         """Log errors"""
         self.logger.error(f"{error_type}: {error_message} | Context: {context or {}}")

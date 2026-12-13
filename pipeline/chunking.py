@@ -1,250 +1,199 @@
-"""Chunking & Processing Layer - Parent-Child Strategy
-Child chunks for vector search (200-400 tokens)
-Parent chunks for LLM context (full section/paragraph)"""
+"""Chunking Layer - structure-aware parent/child chunking on DoclingDocuments.
 
-from typing import List, Dict, Any
+- Child chunks (retrieval unit, <= CHILD_MAX_TOKENS real model tokens) come
+  from Docling's HybridChunker: splits follow the document structure (headings,
+  paragraphs, lists, tables), undersized neighbours are merged, oversized
+  tables are split by rows with the header row repeated. Tables are serialised
+  as Markdown tables.
+- Child text used for embedding/BM25 is *contextualised*: the heading path is
+  prepended ("contextual chunk headers"), which markedly improves retrieval.
+- Parent chunks (LLM context unit, <= PARENT_MAX_TOKENS) group consecutive
+  children of the same section; tiny sections are merged with their neighbour
+  under the same top-level heading.
+- Every chunk carries its page span (page_start/page_end) from Docling
+  provenance, so chunks may cross page boundaries and still cite pages.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 import logging
-import re
-import hashlib
 
+from docling_core.transforms.chunker.hierarchical_chunker import ChunkingDocSerializer, ChunkingSerializerProvider
+from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
+from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
+from docling_core.transforms.serializer.markdown import MarkdownTableSerializer
+from docling_core.types.doc import DoclingDocument
 
-try:
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-    SPLITTER_AVAILABLE = True
-except Exception:
-    SPLITTER_AVAILABLE = False
+from config import settings
 
 logger = logging.getLogger(__name__)
 
 
-# Local fallback splitter with an API similar to langchain's RecursiveCharacterTextSplitter
-class LocalRecursiveCharacterTextSplitter:
-    def __init__(self, chunk_size: int = 1000, chunk_overlap: int = 0, separators=None):
-        self.chunk_size = int(chunk_size)
-        self.chunk_overlap = int(chunk_overlap)
-        self.separators = separators or ["\n\n", "\n", ".", " ", ""]
-        if self.chunk_overlap >= self.chunk_size and self.chunk_size > 0:
-            raise ValueError(
-                f"chunk_overlap ({self.chunk_overlap}) must be smaller than "
-                f"chunk_size ({self.chunk_size}), otherwise splitting cannot progress."
-            )
+class MarkdownTableSerializerProvider(ChunkingSerializerProvider):
+    """Serialise tables as Markdown (default chunk serialisation uses triplets)."""
 
-    def split_text(self, text: str):
-        text = text or ""
-        if len(text) <= self.chunk_size:
-            return [text]
-
-        chunks = []
-        start = 0
-        text_len = len(text)
-        while start < text_len:
-            end = min(start + self.chunk_size, text_len)
-            # Try to backtrack to the nearest separator
-            split_pos = None
-            for sep in self.separators:
-                if not sep:
-                    continue
-                idx = text.rfind(sep, start, end)
-                if idx != -1 and idx + len(sep) > start:
-                    split_pos = idx + len(sep)
-                    break
-            if not split_pos:
-                split_pos = end
-            chunk = text[start:split_pos]
-            chunks.append(chunk)
-
-            if split_pos >= text_len:
-                break
-
-            # Move start forward, keeping an overlap window with the previous chunk
-            next_start = split_pos - self.chunk_overlap
-            # Guard against a stalled loop when overlap would push us backwards/nowhere
-            start = next_start if next_start > start else split_pos
-        return chunks
+    def get_serializer(self, doc: DoclingDocument) -> ChunkingDocSerializer:
+        return ChunkingDocSerializer(doc=doc, table_serializer=MarkdownTableSerializer())
 
 
-class ParentChildChunkingPipeline:
+@dataclass
+class ChunkingResult:
+    parents: List[Dict[str, Any]] = field(default_factory=list)
+    children: List[Dict[str, Any]] = field(default_factory=list)
+
+
+def _common_prefix(paths: List[List[str]]) -> List[str]:
+    if not paths:
+        return []
+    prefix = list(paths[0])
+    for path in paths[1:]:
+        n = 0
+        while n < min(len(prefix), len(path)) and prefix[n] == path[n]:
+            n += 1
+        prefix = prefix[:n]
+    return prefix
+
+
+def _same_heading(a: str, b: str) -> bool:
+    return " ".join(a.split()).casefold() == " ".join(b.split()).casefold()
+
+
+def build_context_text(title: Optional[str], heading_path: List[str], text: str) -> str:
+    """Text that is embedded / indexed for a chunk: a breadcrumb "Title > Section > Subsection" then the chunk.
+
+    The breadcrumb lets a passage be found even when it never names its subject
+    ("this method", "the model"...). The title is not repeated when the first heading already is the title.
     """
-    Chunking strategy:
-    - Child chunk (200-400 tokens): used for vector search - fast, precise
-    - Parent chunk: full section/paragraph - sent to the LLM to generate the answer
-    """
+    crumbs = [h.strip() for h in heading_path or [] if h and h.strip()]
+    title = (title or "").strip()
+    if title and not (crumbs and _same_heading(crumbs[0], title)):
+        crumbs.insert(0, title)
+    breadcrumb = " > ".join(crumbs)
+    return f"{breadcrumb}\n\n{text.strip()}" if breadcrumb else text.strip()
 
-    TOKENS_PER_WORD = 1.3
 
+class DocumentChunker:
     def __init__(
         self,
-        child_chunk_tokens: int = 100,
-        child_overlap_tokens: int = 10,
-        parent_chunk_tokens: int = 1000,  # Full context
-        parent_overlap_tokens: int = 0
+        hf_tokenizer,
+        child_max_tokens: int = settings.CHILD_MAX_TOKENS,
+        parent_max_tokens: int = settings.PARENT_MAX_TOKENS,
+        parent_min_tokens: int = settings.PARENT_MIN_TOKENS,
     ):
-        """
-        Args:
-            child_chunk_tokens: Size of child chunks (tokens)
-            parent_chunk_tokens: Size of parent chunks (tokens)
-            child_overlap_tokens: Overlap for child chunks
-            parent_overlap_tokens: Overlap for parent chunks
-        """
-        if child_chunk_tokens >= parent_chunk_tokens:
-            raise ValueError(
-                f"child_chunk_tokens ({child_chunk_tokens}) must be smaller than "
-                f"parent_chunk_tokens ({parent_chunk_tokens}) for the parent-child "
-                f"strategy to make sense."
-            )
-        if child_overlap_tokens >= child_chunk_tokens:
-            raise ValueError(
-                f"child_overlap_tokens ({child_overlap_tokens}) must be smaller than "
-                f"child_chunk_tokens ({child_chunk_tokens})."
-            )
-        if parent_overlap_tokens >= parent_chunk_tokens:
-            raise ValueError(
-                f"parent_overlap_tokens ({parent_overlap_tokens}) must be smaller than "
-                f"parent_chunk_tokens ({parent_chunk_tokens})."
-            )
-
-        self.child_chunk_tokens = child_chunk_tokens
-        self.parent_chunk_tokens = parent_chunk_tokens
-
-        # 1 token approx 4 chars
-        self.child_chunk_size = int(child_chunk_tokens * 4)
-        self.child_overlap_size = int(child_overlap_tokens * 4)
-
-        self.parent_chunk_size = int(parent_chunk_tokens * 4)
-        self.parent_overlap_size = int(parent_overlap_tokens * 4)
-
-        # Splitters
-        if SPLITTER_AVAILABLE:
-            self.parent_splitter = RecursiveCharacterTextSplitter(
-                chunk_size=self.parent_chunk_size,
-                chunk_overlap=self.parent_overlap_size,
-                separators=["\n\n", "\n", ".", " ", ""]
-            )
-            self.child_splitter = RecursiveCharacterTextSplitter(
-                chunk_size=self.child_chunk_size,
-                chunk_overlap=self.child_overlap_size,
-                separators=["\n\n", "\n", ".", " ", ""]
-            )
-        else:
-            self.parent_splitter = LocalRecursiveCharacterTextSplitter(
-                chunk_size=self.parent_chunk_size,
-                chunk_overlap=self.parent_overlap_size,
-                separators=["\n\n", "\n", ".", " ", ""]
-            )
-            self.child_splitter = LocalRecursiveCharacterTextSplitter(
-                chunk_size=self.child_chunk_size,
-                chunk_overlap=self.child_overlap_size,
-                separators=["\n\n", "\n", ".", " ", ""]
-            )
-
-    def _generate_chunk_id(self, source: str, chunk_type: str, index_path: str, content: str) -> str:
-        """Generate a stable, content-addressed chunk ID"""
-        raw = f"{source}|{chunk_type}|{index_path}|{content}"
-        digest = hashlib.sha1(raw.encode('utf-8')).hexdigest()[:16]
-        return f"{chunk_type}_{digest}"
-
-    def chunk_documents(self, documents: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """
-        Chunk documents using the parent-child strategy
-
-        Returns:
-            {
-                'parent_chunks': [...],
-                'child_chunks': [...],
-                'relationships': [{'child_id': ..., 'parent_id': ...}, ...]
-            }
-        """
-        parent_chunks = []
-        child_chunks = []
-        relationships = []
-
-        for doc_idx, doc in enumerate(documents):
-            content = doc.get('content', '')
-            metadata = doc.get('metadata', {})
-            source = doc.get('source', '')
-
-            if not content or not content.strip():
-                logger.warning(f"Skipping empty document (index={doc_idx}, source={source})")
-                continue
-
-            # Step 1: Create parent chunks (full section/paragraph)
-            doc_parent_chunks = [p for p in self.parent_splitter.split_text(content) if p.strip()]
-
-            # Step 2: For each parent chunk, create child chunks
-            for parent_idx, parent_text in enumerate(doc_parent_chunks):
-                parent_id = self._generate_chunk_id(
-                    source, 'parent', f"{doc_idx}_{parent_idx}", parent_text
-                )
-
-                parent_chunk = {
-                    'id': parent_id,
-                    'content': parent_text,
-                    'source': source,
-                    'metadata': {
-                        **metadata,
-                        'chunk_type': 'parent',
-                        'parent_index': parent_idx,
-                        'size_tokens': self._count_tokens(parent_text)
-                    }
-                }
-                parent_chunks.append(parent_chunk)
-
-                # Create child chunks from the parent chunk
-                doc_child_chunks = [c for c in self.child_splitter.split_text(parent_text) if c.strip()]
-
-                for child_idx, child_text in enumerate(doc_child_chunks):
-                    child_id = self._generate_chunk_id(
-                        source, 'child', f"{doc_idx}_{parent_idx}_{child_idx}", child_text
-                    )
-
-                    child_chunk = {
-                        'id': child_id,
-                        'content': child_text,
-                        'parent_id': parent_id,
-                        'source': source,
-                        'metadata': {
-                            **metadata,
-                            'chunk_type': 'child',
-                            'parent_index': parent_idx,
-                            'child_index': child_idx,
-                            'size_tokens': self._count_tokens(child_text)
-                        }
-                    }
-                    child_chunks.append(child_chunk)
-
-                    # Track relationship
-                    relationships.append({
-                        'child_id': child_id,
-                        'parent_id': parent_id
-                    })
-
-        logger.info(
-            f"Created {len(parent_chunks)} parent chunks and {len(child_chunks)} child chunks "
-            f"from {len(documents)} documents"
+        if child_max_tokens >= parent_max_tokens:
+            raise ValueError("CHILD_MAX_TOKENS must be smaller than PARENT_MAX_TOKENS")
+        self.child_max_tokens = child_max_tokens
+        self.parent_max_tokens = parent_max_tokens
+        self.parent_min_tokens = parent_min_tokens
+        self.tokenizer = HuggingFaceTokenizer(tokenizer=hf_tokenizer, max_tokens=child_max_tokens)
+        self.chunker = HybridChunker(
+            tokenizer=self.tokenizer,
+            merge_peers=True,
+            repeat_table_header=True,
+            serializer_provider=MarkdownTableSerializerProvider(),
         )
 
-        return {
-            'parent_chunks': parent_chunks,
-            'child_chunks': child_chunks,
-            'relationships': relationships,
-            'stats': {
-                'total_documents': len(documents),
-                'total_parent_chunks': len(parent_chunks),
-                'total_child_chunks': len(child_chunks),
-                'avg_child_per_parent': len(child_chunks) / len(parent_chunks) if parent_chunks else 0
-            }
-        }
+    def count_tokens(self, text: str) -> int:
+        return self.tokenizer.count_tokens(text or "")
 
-    def _count_tokens(self, text: str) -> int:
-        """Estimate token count"""
-        word_count = len(text.split())
-        return int(word_count * self.TOKENS_PER_WORD)
+    # ---------------------------------------------------------------- public
+    def chunk(self, doc: DoclingDocument) -> ChunkingResult:
+        children: List[Dict[str, Any]] = []
+        for chunk in self.chunker.chunk(dl_doc=doc):
+            text = (chunk.text or "").strip()
+            if not text:
+                continue
+            headings = [h.strip() for h in (chunk.meta.headings or []) if h and h.strip()]
+            context_text = self.chunker.contextualize(chunk=chunk).strip()
+            pages = sorted({prov.page_no for item in chunk.meta.doc_items for prov in (getattr(item, "prov", None) or [])})
+            children.append({
+                "text": text,
+                "context_text": context_text,
+                "heading_path": headings,
+                "page_start": pages[0] if pages else None,
+                "page_end": pages[-1] if pages else None,
+                "num_tokens": self.count_tokens(text),
+            })
 
-    def chunk_single_document(self, content: str, metadata: Dict = None) -> Dict[str, Any]:
-        """Chunk a single document"""
-        doc = {
-            'content': content,
-            'source': 'inline',
-            'metadata': metadata or {}
-        }
-        return self.chunk_documents([doc])
+        result = ChunkingResult()
+        for parent_index, group in enumerate(self._group(children)):
+            members = [children[i] for i in group]
+            parent_text, heading_path = self._parent_text(members)
+            pages = [p for m in members for p in (m["page_start"], m["page_end"]) if p]
+            result.parents.append({
+                "parent_index": parent_index,
+                "text": parent_text,
+                "heading_path": heading_path,
+                "page_start": min(pages) if pages else None,
+                "page_end": max(pages) if pages else None,
+                "num_tokens": self.count_tokens(parent_text),
+                "child_count": len(members),
+            })
+            for i in group:
+                children[i]["parent_index"] = parent_index
+
+        for chunk_index, child in enumerate(children):
+            child["chunk_index"] = chunk_index
+        result.children = children
+        logger.info(f"Chunked into {len(result.parents)} parents / {len(result.children)} children")
+        return result
+
+    # --------------------------------------------------------------- helpers
+    def _group(self, children: List[Dict[str, Any]]) -> List[List[int]]:
+        """Indices of children per parent."""
+        # 1) sections = runs of children sharing the same heading path
+        sections: List[List[int]] = []
+        for i, child in enumerate(children):
+            if sections and children[sections[-1][0]]["heading_path"] == child["heading_path"]:
+                sections[-1].append(i)
+            else:
+                sections.append([i])
+
+        # 2) split long sections at child boundaries
+        groups: List[List[int]] = []
+        for section in sections:
+            current, tokens = [], 0
+            for i in section:
+                size = children[i]["num_tokens"]
+                if current and tokens + size > self.parent_max_tokens:
+                    groups.append(current)
+                    current, tokens = [], 0
+                current.append(i)
+                tokens += size
+            if current:
+                groups.append(current)
+
+        # 3) merge tiny groups with the previous one under the same top-level heading
+        def size(group: List[int]) -> int:
+            return sum(children[i]["num_tokens"] for i in group)
+
+        def top(group: List[int]) -> Optional[str]:
+            path = children[group[0]]["heading_path"]
+            return path[0] if path else None
+
+        merged: List[List[int]] = []
+        for group in groups:
+            if merged:
+                previous = merged[-1]
+                small = size(previous) < self.parent_min_tokens or size(group) < self.parent_min_tokens
+                if small and top(previous) == top(group) and size(previous) + size(group) <= self.parent_max_tokens:
+                    merged[-1] = previous + group
+                    continue
+            merged.append(group)
+        return merged
+
+    @staticmethod
+    def _parent_text(members: List[Dict[str, Any]]):
+        """Breadcrumb of the shared headings, then children with sub-headings re-inserted."""
+        common = _common_prefix([m["heading_path"] for m in members])
+        lines: List[str] = []
+        if common:
+            lines.append(" > ".join(common))
+        previous = common
+        for member in members:
+            path = member["heading_path"]
+            if path != previous and len(path) > len(common):
+                lines.append("#" * min(len(path) + 1, 6) + " " + path[-1])
+            lines.append(member["text"])
+            previous = path
+        return "\n\n".join(lines), common

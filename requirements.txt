@@ -1,42 +1,62 @@
-# Langchain
-langchain-core==1.2.13
-langchain
-langchain-ollama
-langchain-text-splitter
+# ---------------------------------------------------------------------------
+# Core / API
+# ---------------------------------------------------------------------------
+python-dotenv>=1.0
+pydantic>=2.6
+pydantic-settings>=2.2
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.9        # multipart file uploads in FastAPI
+# Web UI. Gradio >= 6.18 needs huggingface-hub >= 1.2, but transformers 4.x
+# (required by docling / sentence-transformers here) needs huggingface-hub < 1.0.
+gradio>=6.0,<6.18
+huggingface-hub>=0.34,<1.0
+requests>=2.31
 
-# ML/AI
-transformers
-torch>=2.6         # Deep learning backend
-numpy==1.24.3      # Numerical computing
+# ---------------------------------------------------------------------------
+# ML backend
+# torch 2.2.2 is the last release with macOS x86_64 (Intel Mac) wheels, and it
+# is compiled against numpy 1.x.
+# ---------------------------------------------------------------------------
+torch==2.2.2; sys_platform == "darwin" and platform_machine == "x86_64"
+torchvision==0.17.2; sys_platform == "darwin" and platform_machine == "x86_64"
+numpy<2; sys_platform == "darwin" and platform_machine == "x86_64"
+torch>=2.6; sys_platform != "darwin" or platform_machine != "x86_64"
+torchvision; sys_platform != "darwin" or platform_machine != "x86_64"
+transformers>=4.42,<5
+sentence-transformers>=5.0     # encode_query / encode_document + truncate_dim (MRL)
 
-# Core
-python-dotenv==1.0.0
-pydantic
-pydantic-settings
+# ---------------------------------------------------------------------------
+# Document ingestion
+# ---------------------------------------------------------------------------
+# PDF/DOCX/PPTX/XLSX/HTML/MD/CSV/images, layout + TableFormer.
+# docling-parse >= 5 ships no macOS x86_64 wheels (it would compile from source),
+# so Intel Macs stay on docling 2.73.x (docling-parse 4.7.x has wheels).
+docling>=2.60,<2.74; sys_platform == "darwin" and platform_machine == "x86_64"
+docling-parse>=4.7,<5; sys_platform == "darwin" and platform_machine == "x86_64"
+docling>=2.73; sys_platform != "darwin" or platform_machine != "x86_64"
+easyocr>=1.7                   # OCR model (vi + en) for scanned pages and images
+trafilatura>=2.0               # main-content extraction for web pages / HTML
 
+# ---------------------------------------------------------------------------
+# Vector database (Qdrant server, see docker-compose.yml)
+# ---------------------------------------------------------------------------
+qdrant-client>=1.15
+mmh3>=4.0                      # stable token hashing for BM25 sparse vectors
 
-# Local LLM
-ollama
+# ---------------------------------------------------------------------------
+# LLM providers (LangChain)
+# ---------------------------------------------------------------------------
+langchain>=1.0                 # init_chat_model
+langchain-core>=1.0
+langchain-ollama>=1.0          # offline / local models
+langchain-openai>=1.0          # OpenAI + any OpenAI-compatible endpoint
+langchain-anthropic>=1.0       # Claude
+langchain-google-genai>=3.0    # Gemini
+langchain-openrouter>=0.2      # OpenRouter
 
-# Embeddings
-sentence-transformers  # BGE-M3
-chromadb               # Vector DB
-
-# Document Processing
-pymupdf==1.23.8               # PDF parsing
-python-docx==0.8.11           # Word documents
-pandas==2.1.1                 # CSV/Data
-beautifulsoup4==4.12.2        # HTML parsing
-html2text==2020.1.16          # HTML to Markdown
-requests==2.31.0              # Web fetching
-
-# Processing
-unstructured[pdf,docx]==0.12.0  # Document parsing
-rank-bm25==0.2.2                # BM25 retrieval
-
-# Vector & Storage
-redis==5.0.1                    # Document store
-
-# API
-fastapi==0.104.1
-uvicorn==0.24.0
+# ---------------------------------------------------------------------------
+# Dev / tests
+# ---------------------------------------------------------------------------
+pytest>=8.0
+httpx>=0.27                    # FastAPI TestClient

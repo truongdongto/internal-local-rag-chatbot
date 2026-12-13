@@ -1,29 +1,36 @@
-"""Chatbot Pipeline Package"""
+"""Chatbot Pipeline Package.
 
-from pipeline.orchestrator import ChatbotPipeline
-from pipeline.retrieval import (
-    QueryOptimizer,
-    HybridRetriever,
-    Reranker,
-    ContextFetcher
-)
-from pipeline.llm_generation import LLMGenerator, PromptConstructor
-from pipeline.guardrails import (
-    InputGuardrails,
-    OutputGuardrails,
-    ResponseEvaluator
-)
+Exports are resolved lazily so that importing a light submodule (e.g.
+``pipeline.sparse`` or ``pipeline.llm_providers``) does not load torch,
+Docling and the embedding models.
+"""
 
-__version__ = "1.0.0"
-__all__ = [
-    "ChatbotPipeline",
-    "QueryOptimizer",
-    "HybridRetriever",
-    "Reranker",
-    "ContextFetcher",
-    "LLMGenerator",
-    "PromptConstructor",
-    "InputGuardrails",
-    "OutputGuardrails",
-    "ResponseEvaluator"
-]
+from importlib import import_module
+
+__version__ = "2.0.0"
+
+_EXPORTS = {
+    "ChatbotPipeline": "pipeline.orchestrator",
+    "QueryOptimizer": "pipeline.retrieval",
+    "HybridRetriever": "pipeline.retrieval",
+    "Reranker": "pipeline.retrieval",
+    "ContextBuilder": "pipeline.retrieval",
+    "LLMGenerator": "pipeline.llm_generation",
+    "PromptConstructor": "pipeline.llm_generation",
+    "InputGuardrails": "pipeline.guardrails",
+    "OutputGuardrails": "pipeline.guardrails",
+    "ResponseEvaluator": "pipeline.guardrails",
+    "QdrantStore": "pipeline.storage",
+    "EmbeddingService": "pipeline.embeddings",
+    "DocumentChunker": "pipeline.chunking",
+    "IngestionService": "pipeline.ingestion.service",
+    "FeedbackStore": "pipeline.feedback",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name in _EXPORTS:
+        return getattr(import_module(_EXPORTS[name]), name)
+    raise AttributeError(f"module 'pipeline' has no attribute {name!r}")
