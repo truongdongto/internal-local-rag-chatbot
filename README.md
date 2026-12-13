@@ -1,321 +1,238 @@
-# Internal Chatbot — RAG Pipeline
+# Internal Local RAG Chatbot
 
-Chatbot hỏi-đáp nội bộ dựa trên **RAG (Retrieval-Augmented Generation)**:
+Chatbot hỏi-đáp trên tài liệu nội bộ theo kiến trúc **RAG (Retrieval-Augmented Generation)**. Chatbot chỉ trả lời dựa trên tài liệu đã nạp, kèm nguồn trích dẫn (file, số trang, mục). **Toàn bộ chạy trên máy local**, kể cả LLM (Qwen qua [Ollama](https://ollama.com)): tài liệu và câu hỏi không rời khỏi máy.
 
-- Nạp tài liệu công ty ở nhiều định dạng: PDF (kể cả PDF scan), Word, PowerPoint, Excel/CSV, HTML/URL, Markdown, TXT và ảnh.
-- Trả lời câu hỏi **chỉ** dựa trên nội dung đã nạp, kèm trích dẫn nguồn (tên file, số trang, mục) được gắn tự động.
+## Tính năng
 
-Mặc định **mọi thứ chạy trên máy local**: ingest, OCR, embedding, vector DB, reranking và cả LLM sinh câu trả lời (Qwen `qwen3.5:4b` qua [Ollama](https://ollama.com)). Tài liệu và câu hỏi không rời khỏi máy.
+- **Nạp tài liệu đa định dạng:** PDF (kể cả bản scan), Word, PowerPoint, Excel/CSV, HTML/URL, Markdown, TXT và ảnh. OCR tiếng Việt và tiếng Anh. Bảng được giữ dưới dạng Markdown. Tài liệu không đổi sẽ không bị nạp lại.
+- **Tìm kiếm hybrid:** dense vector kết hợp BM25 hiểu tiếng Việt trên Qdrant, rerank bằng Qwen3-Reranker. Câu hỏi không có đáp án nhận "không tìm thấy" mà không cần gọi LLM.
+- **Sinh câu trả lời bằng LLM local:** model mặc định là `qwen3.5:4b`. Câu trả lời được stream từng token và hiểu được câu hỏi nối tiếp trong hội thoại.
+- **Giao diện web (Gradio)** để nạp tài liệu, hỏi đáp, chấm 👍/👎 và xem chi tiết từng bước. Kèm **REST API** (FastAPI).
+- **Tuỳ chọn:** dùng LLM qua API (OpenRouter, OpenAI, Claude, Gemini) và LLM-as-judge để chấm câu trả lời. Cả hai đều tắt mặc định.
 
-- **Generator**: sinh câu trả lời (`LLM_PROVIDER` / `LLM_MODEL`, mặc định `ollama` / `qwen3.5:4b`). `LLM_LOCAL_ONLY=true` chặn mọi provider API, cho mọi vai trò (generator, viết lại câu hỏi, fallback, judge).
-- **Judge (LLM-as-judge)**: chấm câu trả lời bằng một LLM thứ hai. **Tắt mặc định** (`JUDGE_ENABLED=false`); khi tắt, câu trả lời chỉ có điểm heuristic.
+## Kiến trúc
 
-Provider hỗ trợ: Ollama local, endpoint tương thích OpenAI (LM Studio, vLLM… trên localhost được coi là local; Groq, DeepSeek… là API), và các API OpenRouter, OpenAI, Anthropic Claude, Google Gemini (chỉ dùng được khi `LLM_LOCAL_ONLY=false`).
+### Tổng quan
 
-Có **web UI (Gradio)** tại `http://localhost:8000/ui` để nạp tài liệu, hỏi đáp và xem kết quả chấm điểm.
+Mọi thành phần chạy trên cùng một máy. Server FastAPI chứa web UI, REST API và toàn bộ pipeline. Các model OCR, embedding và reranker chạy ngay trong tiến trình server. Qdrant (vector DB) chạy trong Docker, còn LLM chạy trong Ollama.
 
----
+```mermaid
+flowchart LR
+    user(["👤 Người dùng<br/>(trình duyệt)"])
+    client(["🧩 Ứng dụng khác"])
 
-## 1. Kiến trúc
+    subgraph server["Server FastAPI · uvicorn :8000"]
+        ui["Web UI Gradio<br/>/ui"]
+        api["REST API<br/>/ingest · /query · /feedback"]
+        pipe["ChatbotPipeline<br/>(orchestrator)"]
+        ingest["Luồng 1<br/>Nạp tài liệu"]
+        query["Luồng 2<br/>Hỏi đáp"]
+        models["Model chạy trong tiến trình<br/>Docling + EasyOCR<br/>Qwen3-Embedding-0.6B<br/>Qwen3-Reranker-0.6B"]
+    end
 
-```
- file / URL
-    │
-    ▼
-┌───────────────────────── INGESTION (pipeline/ingestion) ─────────────────────────┐
-│ Docling: PDF (text layer + layout + TableFormer), DOCX, PPTX, XLSX, CSV, MD, ảnh │
-│ OCR EasyOCR (vi+en): trang scan, vùng bitmap trong PDF, ảnh trong DOCX/PPTX/XLSX │
-│ trafilatura: lấy nội dung chính của trang web (bỏ menu, footer, quảng cáo)       │
-│ Dedup theo sha256: file không đổi → bỏ qua; file đổi → thay phiên bản cũ         │
-└───────────────────────────────────────┬──────────────────────────────────────────┘
-                                        ▼
-┌────────────────────────── CHUNKING (pipeline/chunking.py) ───────────────────────┐
-│ Child ≤ 256 token thật (HybridChunker, theo heading/đoạn/bảng; bảng → Markdown,  │
-│ bảng dài tách theo hàng và lặp lại header) → đơn vị tìm kiếm                     │
-│ Parent ≤ 1024 token (gom child cùng mục) → ngữ cảnh gửi cho LLM                   │
-│ Mỗi chunk có page_start/page_end và heading_path                                 │
-└───────────────────────────────────────┬──────────────────────────────────────────┘
-                                        ▼
-┌─────────── EMBEDDING + INDEX (pipeline/embeddings.py, sparse.py, storage.py) ────┐
-│ Dense: Qwen3-Embedding-0.6B, 1024 chiều; câu hỏi kèm chỉ dẫn riêng cho bài toán  │
-│ Text được embed = "Tiêu đề tài liệu > mục > tiểu mục" + nội dung chunk           │
-│ Sparse: BM25 hiểu tiếng Việt (giữ dấu, thêm bigram âm tiết), IDF tính ở server   │
-│ Qdrant: collection `rag_chunks` (dense HNSW, bản int8 trong RAM + vector gốc     │
-│         float16 trên đĩa, sparse BM25),                                          │
-│         `rag_parents`, `rag_documents`                                           │
-└───────────────────────────────────────┬──────────────────────────────────────────┘
-                                        ▼
-  QUERY (mỗi request /query hoặc /query/stream)
-   1. InputGuardrails     chặn SQL/script/command/prompt injection
-   2. QueryOptimizer      viết lại câu follow-up thành câu độc lập, tách câu hỏi nhiều ý (LLM, temp 0)
-   3. Qdrant hybrid       dense + BM25 prefetch → RRF ngay trên server, mọi sub-query trong 1 request
-   4. Reranker            Qwen3-Reranker-0.6B (đa ngôn ngữ, có chỉ dẫn; điểm = xác suất "yes");
-                          thứ tự cuối = kết hợp hạng của reranker với hạng của tìm kiếm hybrid
-   5. Relevance gate      điểm rerank cao nhất < RERANK_MIN_SCORE → "không tìm thấy", không gọi LLM
-   6. ContextBuilder      gom theo parent, lấy parent theo batch, đóng gói theo ngân sách token
-   7. LLMGenerator        mặc định Qwen local qua Ollama (API chỉ khi LLM_LOCAL_ONLY=false); nhận kèm các lượt hội thoại
-                          trước (bộ nhớ hội thoại); trả về một lần hoặc stream từng token
-   8. OutputGuardrails → gắn nguồn tự động → AuditLog
-   9. LLM-as-judge         (tắt mặc định, JUDGE_ENABLED) chấm faithfulness / relevance / completeness so với context
-  10. Feedback 👍/👎        người dùng chấm từng câu trả lời → data/feedback.jsonl, so sánh với judge
+    qdrant[("Qdrant · Docker :6333<br/>vector dense + BM25")]
+    ollama["Ollama :11434<br/>LLM qwen3.5:4b"]
+    logs[("data/feedback.jsonl<br/>chatbot_audit.log")]
+
+    user --> ui --> pipe
+    client --> api --> pipe
+    pipe --> ingest & query
+    ingest --> models
+    query --> models
+    ingest -->|"ghi"| qdrant
+    query -->|"tìm kiếm"| qdrant
+    query -->|"sinh câu trả lời"| ollama
+    pipe --> logs
+
+    classDef local fill:#e8f0fe,stroke:#4a6fdc,color:#1a1a1a
+    classDef store fill:#fff4e0,stroke:#d08b00,color:#1a1a1a
+    class models,ollama local
+    class qdrant,logs store
 ```
 
-| Layer        | File                                         | Vai trò |
-| ------------ | -------------------------------------------- | ------- |
-| Ingestion    | `pipeline/ingestion/` (`converter.py`, `ocr.py`, `web.py`, `formats.py`, `service.py`) | Chuyển mọi định dạng sang `DoclingDocument`, OCR, dedup, job nền |
-| Chunking     | `pipeline/chunking.py`                       | Parent/child theo cấu trúc tài liệu, đếm token bằng tokenizer thật |
-| Embedding    | `pipeline/embeddings.py`, `pipeline/sparse.py` | Vector dense (SentenceTransformer) + vector sparse BM25 |
-| Storage      | `pipeline/storage.py`                        | `QdrantStore`: collections, upsert/xoá theo tài liệu, hybrid search |
-| Retrieval    | `pipeline/retrieval.py`                      | `QueryOptimizer`, `HybridRetriever`, `Reranker`, `ContextBuilder` |
-| LLM          | `pipeline/llm_providers.py`, `pipeline/llm_generation.py` | Factory model theo provider + fallback; prompt & sinh câu trả lời |
-| Guardrails   | `pipeline/guardrails.py`                     | Kiểm tra input/output, đánh giá, audit log |
-| Evaluation   | `pipeline/judge.py`                          | `LLMJudge` (LLM-as-judge), `JudgeRunner` (sync / nền, lưu kết quả gần đây) |
-| Feedback     | `pipeline/feedback.py`                       | Lưu 👍/👎, thống kê mức hài lòng và độ khớp với judge |
-| Orchestrator | `pipeline/orchestrator.py`                   | `ChatbotPipeline` nối toàn bộ luồng |
-| API          | `main.py`                                    | FastAPI |
+### Luồng 1: Nạp tài liệu
 
-### Định dạng hỗ trợ
+Mỗi tài liệu được chuyển thành văn bản có cấu trúc (heading, đoạn, bảng, số trang), rồi cắt thành các đoạn nhỏ (chunk) và lưu vào Qdrant dưới hai dạng vector. Việc nạp chạy trong job nền, nên API vẫn phản hồi trong lúc xử lý. Bản cũ của tài liệu chỉ bị thay sau khi bản mới đã xử lý xong; nếu chuyển đổi lỗi, bản cũ vẫn được giữ nguyên.
 
-| Định dạng | Cách xử lý |
+```mermaid
+flowchart TD
+    src(["📄 File tải lên · URL · thư mục INGEST_PATHS"]) --> job["Job chạy nền"]
+    job --> hash{"Nội dung đã có?<br/>(so mã sha256)"}
+    hash -->|"giống hệt"| skip["Bỏ qua"]
+    hash -->|"mới hoặc đã sửa"| kind{"Loại tài liệu"}
+    kind -->|"PDF · ảnh"| pdf["Docling: lớp chữ, bố cục, bảng<br/>EasyOCR cho trang scan"]
+    kind -->|"DOCX · PPTX · XLSX · CSV"| office["Docling<br/>+ OCR chữ trong ảnh nhúng"]
+    kind -->|"HTML · URL"| web["trafilatura: lấy nội dung chính,<br/>bỏ menu và quảng cáo"]
+    kind -->|"MD · TXT"| md["Đọc theo heading"]
+    pdf & office & web & md --> doc["Văn bản có cấu trúc<br/>heading · đoạn · bảng · số trang"]
+    doc --> chunk["Chia chunk theo cấu trúc<br/>child ≤ 256 token · parent ≤ 1024 token"]
+    chunk --> crumb["Gắn đường dẫn mục vào child<br/>Tiêu đề › Mục › Tiểu mục"]
+    crumb --> dense["Vector dense 1024 chiều<br/>Qwen3-Embedding-0.6B"]
+    crumb --> sparse["Vector sparse BM25<br/>giữ dấu tiếng Việt"]
+    dense & sparse --> swap["Ghi vào Qdrant<br/>(bản cũ chỉ bị xoá ngay trước khi ghi)"]
+
+    subgraph qd["Qdrant"]
+        c1[("chunks<br/>child + 2 loại vector")]
+        c2[("parents<br/>văn bản cho LLM")]
+        c3[("documents<br/>danh mục tài liệu")]
+    end
+
+    swap --> c1 & c2 & c3
+
+    classDef local fill:#e8f0fe,stroke:#4a6fdc,color:#1a1a1a
+    classDef store fill:#fff4e0,stroke:#d08b00,color:#1a1a1a
+    classDef muted fill:#f2f2f2,stroke:#999,color:#1a1a1a
+    class pdf,office,dense local
+    class c1,c2,c3 store
+    class skip muted
+```
+
+Ví dụ một child chunk thật. Phần được embed gồm đường dẫn mục và nội dung:
+
+```text
+Understanding LSTM Networks > Variants on Long Short Term Memory
+
+What I've described so far is a pretty normal LSTM. But not all LSTMs are the same as the above. …
+One popular LSTM variant, introduced by Gers & Schmidhuber (2000), is adding "peephole connections" …
+```
+
+Metadata đi kèm: `source` (file hoặc URL), `page_start`/`page_end` = 6, `heading_path`, `num_tokens` = 225, `parent_id` (trỏ tới cả mục "Variants on Long Short Term Memory").
+
+### Luồng 2: Hỏi đáp
+
+```mermaid
+flowchart TD
+    q(["❓ Câu hỏi + lịch sử hội thoại"]) --> guard{"Kiểm tra đầu vào<br/>SQL · script · lệnh shell<br/>· prompt injection"}
+    guard -->|"vi phạm"| reject["Từ chối"]
+    guard -->|"hợp lệ"| need{"Câu hỏi nối tiếp<br/>hoặc nhiều ý?"}
+    need -->|"có"| rewrite["Qwen viết lại thành<br/>1–3 câu hỏi độc lập"]
+    need -->|"không"| search
+    rewrite --> search["Tìm kiếm hybrid trên Qdrant<br/>dense top 40 + BM25 top 40<br/>→ trộn RRF → 8 ứng viên"]
+    search --> rerank["Qwen3-Reranker chấm từng cặp<br/>(câu hỏi, đoạn) từ 0 đến 1<br/>rồi trộn với hạng tìm kiếm"]
+    rerank --> gate{"Điểm cao nhất ≥ 0,1?"}
+    gate -->|"không"| nf["Trả lời “không tìm thấy”<br/>(không gọi LLM)"]
+    gate -->|"có"| build["Ghép context: lấy parent của<br/>các chunk tốt nhất, ≤ 3000 token"]
+    build --> prompt["Prompt = quy tắc trả lời<br/>+ 3 lượt hội thoại gần nhất<br/>+ context + câu hỏi"]
+    prompt --> llm["qwen3.5:4b qua Ollama<br/>stream từng token"]
+    llm --> post["Lọc đầu ra: che email, SĐT, mật khẩu<br/>+ gắn nguồn: file · trang · mục"]
+    post --> ans(["✅ Câu trả lời + response_id"])
+    ans -.->|"người dùng chấm"| fb["👍 / 👎<br/>data/feedback.jsonl"]
+
+    classDef local fill:#e8f0fe,stroke:#4a6fdc,color:#1a1a1a
+    classDef stop fill:#fde8e8,stroke:#c0392b,color:#1a1a1a
+    classDef ok fill:#e6f6ea,stroke:#2e8b57,color:#1a1a1a
+    class rewrite,rerank,llm local
+    class reject,nf stop
+    class ans ok
+```
+
+Thời gian từng bước, đo trên CPU Intel i9, không có GPU:
+
+| Bước | Thời gian |
 | --- | --- |
-| `.pdf` | Lớp text gốc + phân tích layout + bảng (TableFormer). Trang scan hoặc vùng ảnh được OCR tự động; chữ trong hình được OCR và chèn ngay sau hình |
-| `.docx` | Heading, đoạn, danh sách, bảng (giữ cấu trúc Markdown); ảnh nhúng được OCR |
-| `.pptx`, `.xlsx`, `.csv` | Slide, sheet và bảng; ảnh trong slide được OCR |
-| `.html`, `.htm`, URL | Chỉ lấy nội dung chính; URL trỏ tới PDF/DOCX được tải về và xử lý như file |
-| `.md`, `.txt` | Theo cấu trúc heading Markdown |
-| `.png`, `.jpg`, `.tiff`, `.bmp`, `.webp` | OCR |
-| `.doc`, `.odt`, `.rtf`, `.ppt`, `.xls` | Chỉ khi có LibreOffice (`soffice`): chuyển sang định dạng mới rồi xử lý |
+| Embed câu hỏi | 0,2–2 s |
+| Tìm kiếm trên Qdrant | < 0,1 s |
+| Viết lại câu hỏi (chỉ khi cần) | ~8 s |
+| Rerank 8 ứng viên | 13–30 s |
+| LLM đọc prompt (~2.000–3.500 token) | 25–75 s |
+| LLM viết câu trả lời (4–7 token/s) | 5–120 s, tuỳ độ dài |
 
----
+Phần lớn thời gian nằm ở LLM và reranker. Nếu cùng ngữ cảnh đã được Ollama xử lý ở câu trước, chữ đầu tiên xuất hiện gần như ngay lập tức.
 
-## 2. Cài đặt
+### Vì sao thiết kế như vậy
 
-### 2.1. Yêu cầu
+- **Chunk nhỏ để tìm, chunk lớn để trả lời.** Child 256 token khớp sát với câu hỏi. LLM nhận cả parent (cả mục, tối đa 1024 token) nên không bị thiếu ngữ cảnh.
+- **Đường dẫn mục trong mỗi chunk.** Một đoạn như "Table 7…" đứng riêng thì không rõ thuộc tài liệu nào. Khi có thêm "Tiêu đề > Mục", câu hỏi nhắc tới tên tài liệu cũng tìm được đoạn đó.
+- **Tìm kiếm hybrid.** Vector dense hiểu nghĩa của câu hỏi. BM25 bắt đúng từ khoá, tên riêng và con số (ví dụ "GraphGPO", "PMLR 306") mà vector dễ bỏ sót.
+- **Reranker kết hợp hạng tìm kiếm.** Reranker đọc câu hỏi và đoạn văn cùng lúc nên chấm chính xác hơn. Trộn với hạng tìm kiếm hybrid giúp một đoạn đúng không bị reranker đẩy xuống quá sâu: trong một lần đo, đoạn chứa tên tác giả lên từ hạng 7 về hạng 3.
+- **Ngưỡng liên quan trước khi gọi LLM.** Khi tài liệu không có thông tin, chatbot nói "không tìm thấy" thay vì để LLM tự bịa ra câu trả lời, và tiết kiệm được một lượt gọi LLM.
+- **Hoàn toàn local.** Với `LLM_LOCAL_ONLY=true`, mọi lời gọi tới LLM qua API đều bị từ chối, nên tài liệu không bao giờ rời khỏi máy.
 
-- Python 3.10–3.12
-- Docker (chạy Qdrant)
-- [Ollama](https://ollama.com) để chạy LLM local: mở ứng dụng Ollama rồi `ollama pull qwen3.5:4b` (~3,3 GB)
-- RAM khuyến nghị ≥ 16 GB (embedding + reranker + Docling + LLM local)
+### Mã nguồn
 
-> **Intel Mac (x86_64):** torch tối đa là 2.2.2. `requirements.txt` đã có marker theo nền tảng: torch 2.2.2, numpy<2, và docling 2.73.x (vì `docling-parse` ≥ 5 không có wheel cho Intel Mac).
+| Thành phần | File | Công nghệ |
+| --- | --- | --- |
+| Nạp tài liệu | `pipeline/ingestion/` | Docling, EasyOCR, trafilatura |
+| Chia chunk | `pipeline/chunking.py` | Docling HybridChunker, tokenizer của model embedding |
+| Vector | `pipeline/embeddings.py`, `pipeline/sparse.py` | sentence-transformers (Qwen3-Embedding), BM25 tự viết |
+| Lưu trữ và tìm kiếm | `pipeline/storage.py` | Qdrant: HNSW, int8 quantization, RRF |
+| Viết lại câu hỏi, rerank, ghép context | `pipeline/retrieval.py` | Qwen3-Reranker (transformers) |
+| LLM | `pipeline/llm_providers.py`, `pipeline/llm_generation.py` | LangChain, Ollama |
+| Guardrails, audit log | `pipeline/guardrails.py` | regex |
+| Feedback, LLM-as-judge (tuỳ chọn) | `pipeline/feedback.py`, `pipeline/judge.py` | JSON lines |
+| Điều phối | `pipeline/orchestrator.py` | |
+| API, giao diện | `main.py`, `web_ui.py` | FastAPI, Gradio |
 
-### 2.2. Cài môi trường
+## Cài đặt và chạy
+
+**Yêu cầu:** Python 3.10–3.12, Docker, [Ollama](https://ollama.com), RAM từ 16 GB.
 
 ```bash
-conda activate chatbot_env            # hoặc: python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env                 # cấu hình mặc định: chạy hoàn toàn local
 
-# Tải trước toàn bộ model (embedding, reranker, Docling, EasyOCR) để sau đó chạy offline
-python scripts/download_models.py
+python scripts/download_models.py    # tải trước model embedding, reranker, Docling, EasyOCR
+docker compose up -d qdrant          # vector DB
+ollama pull qwen3.5:4b               # LLM (~3,3 GB)
 
-# Vector DB
-docker compose up -d qdrant
-curl http://localhost:6333/readyz     # "all shards are ready"; dashboard: http://localhost:6333/dashboard
-
-# LLM local (Ollama)
-ollama pull qwen3.5:4b
-ollama list                           # model phải có trong danh sách
-```
-
-Khi khởi động, server kiểm tra Ollama và model: nếu Ollama chưa chạy hoặc model chưa được tải, log ghi rõ cách sửa; nếu ổn, model được nạp sẵn vào RAM ở chế độ nền (`OLLAMA_PRELOAD`).
-
-### 2.3. Cấu hình (`.env`)
-
-Xem đầy đủ trong `.env.example`. Các biến quan trọng:
-
-| Nhóm | Biến | Mặc định | Ghi chú |
-| --- | --- | --- | --- |
-| LLM | `LLM_PROVIDER` / `LLM_MODEL` | `ollama` / **bắt buộc** | generator mặc định, ví dụ `qwen3.5:4b` |
-| | `LLM_LOCAL_ONLY` | false (`.env.example`: true) | true = chỉ cho dùng provider local (Ollama, hoặc server tương thích OpenAI trên localhost); provider API bị từ chối ở mọi vai trò |
-| | `OLLAMA_THINK` | `false` | chế độ "suy nghĩ" của model lai như Qwen3.5: `false` / `true` / `low` / `medium` / `high` / trống = mặc định của model. Trên CPU, bật suy nghĩ làm mỗi câu trả lời chậm thêm vài phút |
-| | `OLLAMA_NUM_CTX` / `OLLAMA_KEEP_ALIVE` / `OLLAMA_PRELOAD` | 8192 / `30m` / true | cửa sổ context của model (phải chứa đủ prompt + câu trả lời, nếu không Ollama âm thầm cắt phần đầu prompt; server cảnh báo khi cấu hình không đủ) / thời gian giữ model trong RAM / nạp sẵn model khi khởi động |
-| | `JUDGE_ENABLED` | false | bật/tắt hẳn LLM-as-judge. Khi tắt: không gọi LLM judge, `judge_mode` của request bị bỏ qua, web UI ẩn tuỳ chọn judge |
-| | `JUDGE_PROVIDER` / `JUDGE_MODEL` | `LLM_PROVIDER` / **bắt buộc khi bật judge** | judge; phải khác model generator, không tự lấy model của generator |
-| | `JUDGE_MODE` | `async` | chế độ mặc định khi bật judge: `off` / `async` / `sync` |
-| | `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` | trống | có key thì provider đó được bật |
-| | `OPENAI_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL` | | model mặc định khi request chỉ chọn provider |
-| | `OPENAI_COMPATIBLE_BASE_URL` (+ `_API_KEY`, `_MODEL`) | | Groq, DeepSeek, vLLM, LM Studio… |
-| | `LLM_FALLBACK_PROVIDER` / `LLM_FALLBACK_MODEL` | trống | danh sách model dự phòng (phân tách bằng dấu phẩy), lần lượt được thử khi generator lỗi (429, timeout…); không bao giờ dùng model judge |
-| | `LLM_MAX_TOKENS` | 1024 | giới hạn token đầu ra mỗi câu trả lời. Model suy luận (API, hoặc Ollama khi bật `OLLAMA_THINK`) tiêu một phần cho việc "suy nghĩ" trước khi trả lời: cần khoảng 8000, đặt nhỏ quá thì câu trả lời bị cắt |
-| | `LLM_REASONING_EFFORT` | trống | `low` / `medium` / `high` cho model API có chế độ suy luận (OpenRouter, OpenAI o-series / gpt-5); Ollama dùng `OLLAMA_THINK` |
-| | `LLM_CONTEXT_MAX_TOKENS` | 3000 | ngân sách token cho context đưa vào prompt. Trên CPU, model local đọc khoảng 60 token prompt/giây: mỗi 1000 token context thêm khoảng 15 giây trước khi có chữ đầu tiên |
-| | `QUERY_REWRITE_MODEL` / `QUERY_REWRITE_MAX_TOKENS` | model generator / 1024 | viết lại câu hỏi nối tiếp; model suy luận (reasoning) cần ngân sách token lớn, nếu không sẽ trả về rỗng |
-| | `CHAT_HISTORY_TURNS` / `CHAT_HISTORY_MAX_TOKENS` | 3 / 1500 | bộ nhớ hội thoại: số lượt hỏi–đáp gần nhất đưa cho generator và ngân sách token của chúng (0 = tắt) |
-| Feedback | `FEEDBACK_PATH` | `./data/feedback.jsonl` | nơi lưu 👍/👎 |
-| UI | `UI_ENABLED` / `UI_PATH` | true / `/ui` | web UI Gradio gắn vào server API |
-| Ingest | `OCR_ENGINE` / `OCR_LANGS` | `easyocr` / `vi,en` | cũng hỗ trợ `tesseract` (cần `brew install tesseract-lang`) và `rapidocr` |
-| | `OCR_FORCE_FULL_PAGE` | false | bật nếu PDF có lớp text lỗi |
-| | `TABLE_MODE` | accurate | `fast` cho tốc độ cao hơn |
-| | `AUTO_INGEST_ON_START`, `INGEST_PATHS`, `INGEST_URLS` | | file và/hoặc thư mục, phân tách bằng dấu phẩy |
-| Chunking | `CHILD_MAX_TOKENS` / `PARENT_MAX_TOKENS` | 256 / 1024 | |
-| Embedding | `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` | Qwen3-Embedding-0.6B / 1024 | đổi model hoặc số chiều thì phải index lại (dùng `QDRANT_COLLECTION_PREFIX` mới) |
-| | `EMBEDDING_QUERY_INSTRUCTION` | chỉ dẫn cho tài liệu nội bộ | chỉ dẫn gắn vào câu hỏi trước khi embed (model có hỗ trợ chỉ dẫn như Qwen3); viết bằng tiếng Anh; đổi không cần index lại |
-| Qdrant | `QDRANT_ON_DISK_VECTORS` / `QDRANT_VECTOR_DATATYPE` | true / float16 | vector gốc nằm trên đĩa dạng float16; bản int8 để tìm kiếm vẫn trong RAM. Chỉ áp dụng khi tạo collection mới |
-| Qdrant | `QDRANT_URL` | `http://localhost:6333` | để trống thì dùng chế độ nhúng `QDRANT_PATH` (chỉ cho dev) |
-| Retrieval | `RERANKER_MODEL`, `RERANK_CANDIDATES`, `TOP_K_RESULTS`, `RERANK_MIN_SCORE` | Qwen3-Reranker-0.6B, 8, 8, 0.1 | `BAAI/bge-reranker-v2-m3` vẫn dùng được và nhanh hơn khoảng 5 lần trên CPU |
-| | `RERANKER_MAX_LENGTH` / `RERANKER_INSTRUCTION` | 512 / trống | độ dài tối đa mỗi cặp (câu hỏi, đoạn); chỉ dẫn cho Qwen3-Reranker (trống = dùng `EMBEDDING_QUERY_INSTRUCTION`) |
-| | `RERANK_FUSION_WEIGHT` / `RERANK_FUSION_K` | 0.5 / 5 | thứ tự cuối = `w/(k + hạng rerank) + (1−w)/(k + hạng hybrid)`: đoạn mà tìm kiếm hybrid xếp đầu không bị reranker đẩy mất; `w = 1` = chỉ theo reranker |
-
-### 2.4. Chạy server
-
-```bash
 uvicorn main:app --host 0.0.0.0 --port 8000
-curl http://localhost:8000/health
 ```
 
-Mở web UI tại **http://localhost:8000/ui**; tài liệu API ở http://localhost:8000/docs.
+- Web UI: http://localhost:8000/ui
+- Tài liệu API: http://localhost:8000/docs
 
-Nếu `AUTO_INGEST_ON_START=true`, các đường dẫn trong `INGEST_PATHS` (ví dụ `./documents`) được nạp trong **luồng nền**: API sẵn sàng ngay, và file không đổi sẽ được bỏ qua.
+Khi khởi động, server tự nạp thư mục `documents/` (`INGEST_PATHS`) ở chế độ nền và kiểm tra Ollama cùng model; nếu thiếu gì, log ghi rõ cách sửa.
 
----
+> **Intel Mac:** `requirements.txt` tự chọn torch 2.2.2, numpy<2 và docling 2.73.x cho nền tảng này.
 
-## 3. Web UI (Gradio)
+## Cấu hình chính (`.env`)
 
-Mở **http://localhost:8000/ui** sau khi chạy server. Giao diện bằng tiếng Anh, gồm 3 tab:
+Danh sách đầy đủ, kèm chú thích, xem trong [`.env.example`](.env.example).
 
-| Tab | Chức năng |
+| Biến | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `LLM_PROVIDER` / `LLM_MODEL` | `ollama` / `qwen3.5:4b` | LLM sinh câu trả lời |
+| `LLM_LOCAL_ONLY` | `true` | Chặn mọi provider API, để dữ liệu không ra khỏi máy |
+| `OLLAMA_THINK` | `false` | Tắt chế độ "suy nghĩ" của Qwen (bật thì chậm hơn nhiều trên CPU) |
+| `LLM_CONTEXT_MAX_TOKENS` | `3000` | Lượng context đưa vào prompt: càng nhỏ thì trả lời càng nhanh |
+| `LLM_MAX_TOKENS` | `1024` | Độ dài tối đa của câu trả lời |
+| `EMBEDDING_MODEL` | `Qwen/Qwen3-Embedding-0.6B` | Đổi model thì phải index lại (đặt `QDRANT_COLLECTION_PREFIX` mới) |
+| `RERANKER_MODEL` | `Qwen/Qwen3-Reranker-0.6B` | `BAAI/bge-reranker-v2-m3` nhanh hơn khoảng 5 lần trên CPU |
+| `TOP_K_RESULTS` / `RERANK_MIN_SCORE` | `8` / `0.1` | Số đoạn giữ lại / ngưỡng để trả lời "không tìm thấy" |
+| `INGEST_PATHS` | `./documents` | File hoặc thư mục tự nạp khi khởi động |
+| `JUDGE_ENABLED` | `false` | Bật LLM-as-judge (cần thêm `JUDGE_MODEL`) |
+
+Muốn dùng LLM qua API: đặt `LLM_LOCAL_ONLY=false`, `LLM_PROVIDER` (`openrouter`, `openai`, `anthropic`, `gemini` hoặc `openai_compatible`) và API key tương ứng.
+
+## API
+
+| Endpoint | Chức năng |
 | --- | --- |
-| **Conversation** | Chỉ có khung chat giữa người dùng và LLM generator. Câu trả lời **hiện dần theo từng token** (trước đó hiện trạng thái: đang tìm, đang xếp hạng, đang sinh). Khi xong, câu trả lời được thay bằng bản hoàn chỉnh kèm nguồn (file · `p.` số trang · `§` mục). Các lượt hỏi–đáp trước được đưa cho LLM nên câu hỏi nối tiếp ("còn trường hợp kia thì sao?") được hiểu đúng. Dưới mỗi câu trả lời có 👍 / 👎 và nút cờ để chọn lỗi cụ thể (*Incorrect*, *Incomplete*, *Missed information*, *Wrong sources*). |
-| **Documents** | Tải lên một hoặc nhiều file (PDF, DOCX, PPTX, XLSX, CSV, HTML, MD, TXT, ảnh) hoặc nhập URL rồi bấm *Process documents*; theo dõi kết quả xử lý từng file. Bảng *Knowledge base* liệt kê tài liệu hiện có. Có thể chọn nhiều tài liệu để xoá cùng lúc. |
-| **Details** | Thông tin chi tiết dạng JSON: câu trả lời gần nhất (câu hỏi sau khi viết lại, các đoạn context và điểm rerank, model generator, token, thời gian ra token đầu tiên, số lượt hội thoại đã dùng, kết quả judge, thời gian từng bước), cấu hình LLM (generator / judge / query rewriter / provider / fallback), các lần chấm của judge, **feedback của người dùng** (tỉ lệ hài lòng, lý do, độ khớp giữa người dùng và judge), trạng thái hệ thống. Nút *Export all details as JSON* tải toàn bộ về một file `.json`. Phần *Generation settings* cho phép đổi provider/model của generator và chế độ judge trong phiên trình duyệt. |
-
-Ở chế độ judge `async`, câu trả lời hiện ngay; kết quả judge được cập nhật vào tab Details khi chấm xong.
-
----
-
-## 4. Sử dụng API
-
-### 4.1. Nạp tài liệu
+| `POST /ingest/file`, `POST /ingest/url` | Nạp file (nhiều file một lần) hoặc URL; chạy nền, trả về `job_id` |
+| `GET /ingest/jobs/{job_id}` | Theo dõi tiến độ nạp |
+| `GET /documents`, `DELETE /documents/{doc_id}` | Liệt kê / xoá tài liệu |
+| `POST /query`, `POST /query/stream` | Hỏi đáp (`/query/stream` trả về luồng Server-Sent Events) |
+| `POST /feedback`, `GET /feedback` | Gửi đánh giá 👍/👎 / xem thống kê |
+| `GET /status`, `GET /llm/providers` | Trạng thái hệ thống, LLM đang dùng |
 
 ```bash
-# Một hoặc nhiều file bất kỳ định dạng hỗ trợ → chạy nền, trả về job_id
-curl -X POST http://localhost:8000/ingest/file \
-  -F "files=@/path/to/So_tay_nhan_vien.docx" -F "files=@/path/to/Quy_che_scan.pdf"
+curl -X POST http://localhost:8000/ingest/file -F "files=@So_tay_nhan_vien.pdf"
 
-# Theo dõi job
-curl http://localhost:8000/ingest/jobs/<job_id>
-
-# Chạy đồng bộ (file nhỏ); force=true để index lại dù nội dung không đổi
-curl -X POST "http://localhost:8000/ingest/file?wait=true" -F "files=@notes.md"
-
-# Trang web hoặc tài liệu qua URL
-curl -X POST http://localhost:8000/ingest/url -H "Content-Type: application/json" \
-  -d '{"url": "https://example.com/internal-policy", "wait": true}'
-
-# Danh sách / xoá tài liệu
-curl http://localhost:8000/documents
-curl -X DELETE http://localhost:8000/documents/<doc_id>
-```
-
-Các endpoint cũ `/ingest/pdf`, `/ingest/docx`, `/ingest/html?url=` vẫn hoạt động (đồng bộ, giữ nguyên dạng response).
-
-### 4.2. Hỏi đáp
-
-```bash
-# Dùng provider/model mặc định trong .env
 curl -X POST http://localhost:8000/query -H "Content-Type: application/json" \
-  -d '{"question": "Nhân viên được nghỉ phép bao nhiêu ngày mỗi năm?", "user_id": "employee_001"}'
-
-# Chọn LLM cho riêng câu hỏi này
-curl -X POST http://localhost:8000/query -H "Content-Type: application/json" \
-  -d '{"question": "Nhân viên được nghỉ phép bao nhiêu ngày mỗi năm?",
-       "provider": "anthropic", "model": "claude-haiku-5-5"}'
-
-# Câu hỏi follow-up kèm lịch sử hội thoại
-curl -X POST http://localhost:8000/query -H "Content-Type: application/json" \
-  -d '{"question": "Còn sau 10 năm làm việc thì sao?",
-       "conversation_history": [
-         {"role": "user", "content": "Nhân viên được nghỉ phép bao nhiêu ngày mỗi năm?"},
-         {"role": "assistant", "content": "Nhân viên được nghỉ 12 ngày phép mỗi năm."}]}'
-
-# Các provider đã cấu hình (không bao giờ trả API key)
-curl http://localhost:8000/llm/providers
-```
-
-`execution_details` trong response có `provider`, `model`, `queries` (sau khi viết lại), `best_rerank_score`, `history_messages` (số tin nhắn hội thoại đưa cho LLM), `usage` (token), và `timings_ms` cho từng bước (`rewrite_ms`, `embed_ms`, `vector_search_ms`, `rerank_ms`, `context_ms`, `llm_ms`, `total_ms`). Response cũng có `response_id`, dùng để gửi feedback.
-
-**Bộ nhớ hội thoại:** `conversation_history` được dùng hai lần: để viết lại câu hỏi nối tiếp thành câu độc lập trước khi tìm kiếm, và (tối đa `CHAT_HISTORY_TURNS` lượt gần nhất, trong `CHAT_HISTORY_MAX_TOKENS` token) đưa cho LLM như các lượt chat trước. Danh sách nguồn và các câu báo lỗi bị loại khỏi lịch sử. LLM chỉ dùng lịch sử để hiểu câu hỏi; mọi dữ kiện vẫn phải đến từ context hiện tại. Server không lưu phiên: client gửi lịch sử theo mỗi request (web UI tự làm việc này).
-
-**Streaming (Server-Sent Events):**
-
-```bash
-curl -N -X POST http://localhost:8000/query/stream -H "Content-Type: application/json" \
   -d '{"question": "Nhân viên được nghỉ phép bao nhiêu ngày mỗi năm?"}'
-# event: status  data: {"stage": "retrieval", "message": "Searching the knowledge base…"}
-# event: status  data: {"stage": "generation", ...}
-# event: token   data: {"text": "Nhân viên"}          ← lặp lại cho tới hết câu trả lời
-# event: final   data: {<QueryResponse đầy đủ>}       ← luôn là sự kiện cuối
 ```
 
-Sự kiện `final` chứa câu trả lời đã qua output guardrails và có danh sách nguồn: client nên hiển thị nó thay cho phần text đã stream.
+Response gồm câu trả lời, nguồn, `response_id` (dùng để gửi feedback) và `execution_details`: các câu hỏi sau khi viết lại, điểm rerank, token đã dùng, thời gian từng bước.
 
-### 4.3. Feedback của người dùng
+## Kiểm thử
 
 ```bash
-# 👎 kèm lý do (response_id lấy từ /query hoặc /query/stream)
-curl -X POST http://localhost:8000/feedback -H "Content-Type: application/json" \
-  -d '{"response_id": "<response_id>", "rating": "down", "reason": "incomplete", "comment": "thiếu mức cho quản lý"}'
-
-# Tổng hợp: tỉ lệ hài lòng, lý do, theo model, độ khớp với LLM judge
-curl http://localhost:8000/feedback
+pytest                   # unit test, không cần model hay Docker
+pytest -m integration    # chạy với model thật (Docling, EasyOCR, embedding, reranker); chậm
 ```
 
-`rating`: `up` | `down` | `cleared` (bỏ chấm). Server giữ khoảng `RESPONSE_CACHE_SIZE` câu trả lời gần nhất trong bộ nhớ; với câu trả lời cũ hơn (hoặc sau khi khởi động lại), gửi thêm `question` và `answer`. Mỗi lượt bấm được ghi vào `FEEDBACK_PATH`; thống kê chỉ dùng lượt chấm mới nhất của mỗi câu trả lời. Chỉ số `judge_agreement` cho biết judge đồng ý với người dùng tới đâu: `judge_pass_user_down` cao nghĩa là judge đang quá dễ dãi.
+## Hạn chế
 
-### 4.4. Đánh giá chất lượng câu trả lời (LLM-as-judge)
-
-> **Tắt mặc định** (`JUDGE_ENABLED=false`) để mọi thứ chạy local. Phần dưới đây chỉ áp dụng khi đặt `JUDGE_ENABLED=true` và cấu hình `JUDGE_MODEL`.
-
-Mỗi câu trả lời do LLM sinh ra được một LLM "giám khảo" chấm lại, dựa trên **đúng context** mà generator đã nhận:
-
-| Tiêu chí | Ý nghĩa |
-| --- | --- |
-| `faithfulness` | mọi khẳng định trong câu trả lời đều có trong context (không bịa) |
-| `answer_relevance` | câu trả lời đúng trọng tâm câu hỏi |
-| `completeness` | dùng đủ thông tin cần thiết có trong context |
-| `missed_answer` | trả lời "không tìm thấy" trong khi context có đáp án |
-
-Điểm 1–5 được quy về 0–1. Kết quả `pass` khi faithfulness ≥ 4, relevance ≥ 3 và không phải `missed_answer`. `overall_quality_score` = 0,5·faithfulness + 0,3·relevance + 0,2·completeness.
-
-```bash
-# Chấm ngay (chờ thêm một lượt gọi LLM)
-curl -X POST http://localhost:8000/query -H "Content-Type: application/json" \
-  -d '{"question": "Nhân viên được nghỉ phép bao nhiêu ngày?", "judge_mode": "sync"}'
-
-# Mặc định (async): response có evaluation.evaluation_id, kết quả lấy sau
-curl http://localhost:8000/evaluations/<evaluation_id>
-
-# Tổng hợp: pass rate, điểm trung bình, số câu "missed answer", danh sách gần đây
-curl http://localhost:8000/evaluations
-```
-
-Kết quả chấm cũng được ghi vào `chatbot_audit.log` (dòng `JUDGE {...}` dạng JSON).
-Judge luôn là **một LLM riêng**: phải đặt `JUDGE_MODEL`, và nếu thiếu thì không chấm, response sẽ ghi rõ lý do. Nếu một request chọn generator trùng model với judge, kết quả được đánh dấu `self_evaluation: true` (tự đánh giá, dễ thiên lệch). `GET /llm/providers` cho biết model nào đang giữ vai trò nào.
-
-### 4.5. Khác
-
-```bash
-curl http://localhost:8000/status            # trạng thái, thống kê Qdrant, cấu hình
-curl -X POST http://localhost:8000/admin/clear-db
-```
-
----
-
-## 5. Kiểm thử
-
-```bash
-pytest                    # unit test nhanh: sparse, LLM providers, streaming, feedback, Qdrant, API, UI
-pytest -m integration     # end-to-end với model thật: Docling, EasyOCR, embedding, reranker trên tài liệu mẫu tự sinh
-```
-
----
-
-## 6. Lưu ý và hạn chế
-
-- **Bảo mật khi dùng API:** câu hỏi và context trích từ tài liệu nội bộ được gửi tới nhà cung cấp API, cả cho generator lẫn judge. Cấu hình mặc định (Ollama, `LLM_LOCAL_ONLY=true`) không gửi gì ra ngoài.
-- **Tốc độ của LLM local trên CPU:** Ollama trên Mac Intel chỉ chạy bằng CPU (không dùng GPU AMD). Với `qwen3.5:4b` trên i9-9880H: đọc prompt khoảng 60 token/giây, sinh khoảng 6 token/giây. Một câu hỏi mất khoảng 1–3 phút (chữ đầu tiên sau khoảng 1 phút), chậm hơn nhiều khi máy nóng và CPU bị hạ xung. Muốn nhanh hơn thì giảm `LLM_CONTEXT_MAX_TOKENS` (2000 vẫn trả lời đúng bộ câu hỏi thử). `qwen3.5:2b` chỉ nhanh hơn khoảng 1,5 lần nhưng hay sai ở câu hỏi cần tra số liệu chi tiết, nên không khuyến nghị.
-- **Streaming và guardrails:** token được gửi tới người dùng trước khi qua output guardrails; bản cuối (sự kiện `final`) mới là bản đã lọc. Nếu cần chặn tuyệt đối trước khi hiển thị, dùng `/query` thay vì `/query/stream`.
-- **Model suy luận và giới hạn token:** nếu model dùng hết `LLM_MAX_TOKENS` khi đang suy luận, câu trả lời bị cắt sẽ kèm cảnh báo ⚠️; nếu chưa kịp viết gì, chatbot báo rõ là hết giới hạn token (không trả lời "không tìm thấy"). Tab Details hiện `finish_reason`, `truncated` và `reasoning_tokens` để kiểm tra.
-- **Hỏi tiếng Việt về tài liệu tiếng Anh:** tìm kiếm xuyên ngôn ngữ yếu với thuật ngữ chuyên biệt. Ví dụ "Ai là tác giả liên hệ của bài báo GraphGPO?" không tìm được đoạn ghi "Correspondence to" (nằm ngoài top 40), trong khi "Tác giả liên hệ (corresponding author) của bài báo GraphGPO là ai?" tìm được ở hạng 3. Khi hỏi tiếng Việt, hãy kèm thuật ngữ tiếng Anh của tài liệu nếu biết. Muốn khắc phục triệt để, cần dịch câu hỏi sang ngôn ngữ của tài liệu (thêm một lượt gọi LLM) hoặc dùng model embedding lớn hơn.
-- **Bộ nhớ hội thoại:** server không lưu phiên. Web UI giữ lịch sử trong tab trình duyệt (mất khi tải lại trang), và chỉ vài lượt gần nhất được đưa cho LLM; chưa có tóm tắt hội thoại dài.
-- **Chi phí của LLM-as-judge (khi bật):** mỗi câu trả lời tốn thêm một lượt gọi model judge, với context dài tương đương generator. Có thể giảm `JUDGE_SAMPLE_RATE` hoặc đặt `JUDGE_ENABLED=false`. Kết quả chấm chỉ lưu trong bộ nhớ (mất khi khởi động lại) và trong audit log.
+- **Hỏi tiếng Việt về tài liệu tiếng Anh:** khó tìm đúng các thuật ngữ chuyên biệt. Ví dụ, "tác giả liên hệ" không khớp với "Correspondence to". Hãy kèm thuật ngữ tiếng Anh trong câu hỏi nếu biết.
+- **Streaming:** các token được hiển thị trước khi qua bộ lọc đầu ra; chỉ sự kiện `final` là bản đã lọc. Cần chặn tuyệt đối thì dùng `/query`.
+- **Hội thoại:** server không lưu phiên; client gửi kèm lịch sử ở mỗi request (web UI tự làm việc này).
